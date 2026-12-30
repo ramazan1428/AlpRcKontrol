@@ -1,0 +1,66 @@
+name: Build Alp RC kontrol APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check native libraries
+        id: check_libs
+        run: |
+          if find app/src/main/jniLibs -name "libmjpeg_jni.so" | grep -q .; then
+            echo "has_mjpeg=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_mjpeg=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::libmjpeg_jni.so bulunamadi! APK derlenecek ancak telefonda calismasi icin app/src/main/jniLibs/arm64-v8a/ altina libmjpeg_jni.so ve libmy_log_wrapper.so yuklenmelidir."
+          fi
+          if find app/src/main/jniLibs -name "libmy_log_wrapper.so" | grep -q .; then
+            echo "has_log=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_log=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::libmy_log_wrapper.so bulunamadi! libmjpeg_jni.so bu kutuphaneye bagimlidir."
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk Alp-RC-kontrol.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Alp-RC-kontrol-APK
+          path: Alp-RC-kontrol.apk
+
+      - name: Publish GitHub Release (when native libs are present)
+        if: steps.check_libs.outputs.has_mjpeg == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest Alp-RC-kontrol.apk --clobber
+          else
+            gh release create latest Alp-RC-kontrol.apk \
+              --title "Alp RC kontrol (Son Sürüm)" \
+              --notes "Alp RC kontrol Android APK dosyası. Telefonunuza doğrudan indirip kurabilirsiniz."
+          fi
