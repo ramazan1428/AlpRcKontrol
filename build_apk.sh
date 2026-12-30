@@ -14,7 +14,7 @@ RES_ZIP="$OUT_DIR/res.zip"
 UNALIGNED_APK="$OUT_DIR/app-unaligned.apk"
 ALIGNED_APK="$OUT_DIR/app-aligned.apk"
 FINAL_APK="$PROJECT_DIR/Alp-RC-kontrol.apk"
-KEYSTORE="$OUT_DIR/debug.keystore"
+KEYSTORE="$PROJECT_DIR/debug.keystore"
 
 rm -rf "$OUT_DIR"
 mkdir -p "$GEN_DIR" "$OBJ_DIR" "$DEX_DIR"
@@ -29,7 +29,7 @@ with open(src, "r", encoding="utf-8") as f:
 if 'package="' not in text:
     text = text.replace(
         '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
-        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ramazan.wificar" android:versionCode="1" android:versionName="1.0">'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ramazan.wificar" android:versionCode="2" android:versionName="1.0.1">'
     )
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
@@ -44,8 +44,8 @@ echo "[2/6] Linking resources with aapt2..."
     --manifest "$MANIFEST_BUILD" \
     --min-sdk-version 21 \
     --target-sdk-version 34 \
-    --version-code 1 \
-    --version-name "1.0" \
+    --version-code 2 \
+    --version-name "1.0.1" \
     --java "$GEN_DIR" \
     -o "$UNALIGNED_APK" \
     "$RES_ZIP"
@@ -87,15 +87,17 @@ PY
 echo "[6/6] Aligning and signing APK..."
 "$BUILD_TOOLS/zipalign" -f -p 4 "$UNALIGNED_APK" "$ALIGNED_APK"
 
-keytool -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -storepass android \
-    -alias androiddebugkey \
-    -keypass android \
-    -keyalg RSA \
-    -keysize 2048 \
-    -validity 10000 \
-    -dname "CN=Alp RC kontrol,O=Android,C=TR" >/dev/null 2>&1
+if [ ! -f "$KEYSTORE" ]; then
+    keytool -genkeypair -v \
+        -keystore "$KEYSTORE" \
+        -storepass android \
+        -alias androiddebugkey \
+        -keypass android \
+        -keyalg RSA \
+        -keysize 2048 \
+        -validity 10000 \
+        -dname "CN=Alp RC kontrol,O=Android,C=TR" >/dev/null 2>&1
+fi
 
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$KEYSTORE" \
