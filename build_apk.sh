@@ -29,7 +29,7 @@ with open(src, "r", encoding="utf-8") as f:
 if 'package="' not in text:
     text = text.replace(
         '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
-        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ramazan.wificar" android:versionCode="4" android:versionName="1.1.0">'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.ramazan.wificar" android:versionCode="5" android:versionName="1.2.0">'
     )
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
@@ -44,8 +44,8 @@ echo "[2/6] Linking resources with aapt2..."
     --manifest "$MANIFEST_BUILD" \
     --min-sdk-version 21 \
     --target-sdk-version 34 \
-    --version-code 4 \
-    --version-name "1.1.0" \
+    --version-code 5 \
+    --version-name "1.2.0" \
     --java "$GEN_DIR" \
     -o "$UNALIGNED_APK" \
     "$RES_ZIP"
