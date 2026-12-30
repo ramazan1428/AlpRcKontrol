@@ -29,6 +29,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.cooingdv.wificar.interfaces.OnStreamListener;
+import com.cooingdv.wificar.utils.RtspMjpegClient;
 import com.cooingdv.wificar.utils.StreamClient;
 
 import java.io.BufferedOutputStream;
@@ -48,10 +49,14 @@ public class MainActivity extends Activity implements OnStreamListener {
     private TextView statusText;
     private Button btnSpeed;
     private Button btnRecord;
+    private Button btnRotate;
     private ScheduledExecutorService commandTimer;
     private ConnectivityManager.NetworkCallback wifiCallback;
 
     private volatile boolean streamStarted = false;
+    private volatile boolean useRtspMode = false;
+    private RtspMjpegClient rtspClient = null;
+    private String activeGatewayIp = null;
 
     // 128 (0x80) = Nötr Merkez
     private volatile int steering = 128; // 1 = Sol, 255 = Sağ
@@ -62,8 +67,8 @@ public class MainActivity extends Activity implements OnStreamListener {
     private final int[] speedSteps = {30, 60, 100};
     private int speedIndex = 2; // Varsayılan %100
 
-    // Ekran döndürme (180 derece flip)
-    private volatile boolean isFlipped = false;
+    // Ekran döndürme: 0°, 90°, 180°, 270°
+    private volatile int rotationDegrees = 0;
 
     // Fotoğraf ve MJPEG Video Kayıt durumu
     private volatile byte[] latestJpeg = null;
@@ -90,7 +95,7 @@ public class MainActivity extends Activity implements OnStreamListener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Üst Araç Çubuğu: Fotoğraf, Video Kayıt, Hız Kademesi, 180° Döndür, Yeniden Bağlan
+        // Üst Araç Çubuğu
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER);
@@ -100,13 +105,13 @@ public class MainActivity extends Activity implements OnStreamListener {
         Button btnPhoto = makeTopBtn("📷 FOTO", this::capturePhoto);
         btnRecord = makeTopBtn("⏺ KAYIT", this::toggleRecording);
         btnSpeed = makeTopBtn("⚡ HIZ: %100", this::cycleSpeed);
-        Button btnFlip = makeTopBtn("🔄 180°", this::toggleFlip);
+        btnRotate = makeTopBtn("🔄 0°", this::cycleRotation);
         Button btnReconnect = makeTopBtn("📡 BAĞLAN", this::manualReconnect);
 
         topBar.addView(btnPhoto);
         topBar.addView(btnRecord);
         topBar.addView(btnSpeed);
-        topBar.addView(btnFlip);
+        topBar.addView(btnRotate);
         topBar.addView(btnReconnect);
 
         FrameLayout.LayoutParams topBarLp = new FrameLayout.LayoutParams(
@@ -118,7 +123,7 @@ public class MainActivity extends Activity implements OnStreamListener {
 
         // Bağlantı Durum Bilgisi
         statusText = new TextView(this);
-        statusText.setText("Araç Wi-Fi Ağına Bağlanın (HD / KY-HD)...");
+        statusText.setText("Araç Wi-Fi Ağına Bağlanın...");
         statusText.setTextColor(Color.CYAN);
         statusText.setBackgroundColor(0xAA000000);
         statusText.setPadding(24, 10, 24, 10);
@@ -161,7 +166,7 @@ public class MainActivity extends Activity implements OnStreamListener {
     private void manualReconnect() {
         boolean bound = bindExistingWifiSync();
         if (bound) {
-            startStreamAfterWifiBound();
+            restartStreamForCurrentWifi();
             Toast.makeText(this, "Wi-Fi bağlandı, kamera aranıyor...", Toast.LENGTH_SHORT).show();
         } else {
             updateStatus("Wi-Fi bulunamadı! Telefonu aracın Wi-Fi ağına bağlayın.");
@@ -170,13 +175,10 @@ public class MainActivity extends Activity implements OnStreamListener {
     }
 
     private void bindWifiAndStart() {
-        // 1. Önce halihazırda bağlı olan Wi-Fi ağını senkron olarak bul ve sürece bağla
-        //    (Böylece UDP soketi 5G/mobil veri yerine doğrudan Wi-Fi üzerinden açılır)
         if (bindExistingWifiSync()) {
-            startStreamAfterWifiBound();
+            startStreamForCurrentWifi();
         }
 
-        // 2. İnternetsiz araç Wi-Fi ağlarını da yakalamak için NET_CAPABILITY_INTERNET kaldırılır
         ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             NetworkRequest req = new NetworkRequest.Builder()
@@ -188,7 +190,7 @@ public class MainActivity extends Activity implements OnStreamListener {
                 @Override
                 public void onAvailable(Network network) {
                     bindNetwork(cm, network);
-                    startStreamAfterWifiBound();
+                    startStreamForCurrentWifi();
                 }
 
                 @Override
@@ -229,43 +231,83 @@ public class MainActivity extends Activity implements OnStreamListener {
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             ConnectivityManager.setProcessDefaultNetwork(network);
         }
-        String info = getWifiInfoSummary();
-        updateStatus(info);
     }
 
-    private String getWifiInfoSummary() {
+    private String getWifiGatewayIp() {
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null) {
                 DhcpInfo dhcp = wm.getDhcpInfo();
                 if (dhcp != null && dhcp.gateway != 0) {
-                    String ip = formatIp(dhcp.ipAddress);
-                    String gw = formatIp(dhcp.gateway);
-                    if ("192.168.169.1".equals(gw)) {
-                        return "Wi-Fi Bağlı (" + ip + " → " + gw + ":8800) - Kamera bekleniyor...";
-                    } else {
-                        return "Wi-Fi: " + ip + " | Ağ Geçidi: " + gw + " (Beklenen: 192.168.169.1)";
-                    }
+                    return formatIp(dhcp.gateway);
                 }
             }
         } catch (Exception ignored) {
         }
-        return "Wi-Fi Bağlandı - Kamera bekleniyor (192.168.169.1:8800)...";
+        return "192.168.1.1";
+    }
+
+    private String getWifiLocalIp() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                DhcpInfo dhcp = wm.getDhcpInfo();
+                if (dhcp != null && dhcp.ipAddress != 0) {
+                    return formatIp(dhcp.ipAddress);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "?";
     }
 
     private String formatIp(int ip) {
         return (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "." + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
     }
 
-    private synchronized void startStreamAfterWifiBound() {
-        if (streamStarted) return;
-        try {
-            StreamClient client = StreamClient.getInstance();
-            client.setOnStreamListener(this);
-            client.startServer();
+    private synchronized void restartStreamForCurrentWifi() {
+        if (rtspClient != null) {
+            rtspClient.stop();
+            rtspClient = null;
+        }
+        streamStarted = false;
+        startStreamForCurrentWifi();
+    }
+
+    private synchronized void startStreamForCurrentWifi() {
+        String gw = getWifiGatewayIp();
+        String localIp = getWifiLocalIp();
+
+        if (streamStarted && gw.equals(activeGatewayIp)) {
+            return;
+        }
+
+        if (rtspClient != null) {
+            rtspClient.stop();
+            rtspClient = null;
+        }
+
+        activeGatewayIp = gw;
+
+        if ("192.168.169.1".equals(gw)) {
+            // FLOW-UFO / BL60x ailesi: libmjpeg_jni.so (UDP 8800)
+            useRtspMode = false;
+            updateStatus("Wi-Fi (" + localIp + " → " + gw + ":8800) - Kamera bekleniyor...");
+            try {
+                StreamClient client = StreamClient.getInstance();
+                client.setOnStreamListener(this);
+                client.startServer();
+                streamStarted = true;
+            } catch (Throwable t) {
+                updateStatus("Kamera kütüphanesi hatası: " + t.getMessage());
+            }
+        } else {
+            // CooingDV RTSP ailesi: rtsp://<gw>:7070/webcam + UDP <gw>:7099
+            useRtspMode = true;
+            updateStatus("Wi-Fi (" + localIp + " → " + gw + ") RTSP 7070 + UDP 7099 bağlanıyor...");
+            rtspClient = new RtspMjpegClient(gw, 7070, 7099, this, this::updateStatus);
+            rtspClient.start();
             streamStarted = true;
-        } catch (Throwable t) {
-            updateStatus("Kamera kütüphanesi hatası: " + t.getMessage());
         }
     }
 
@@ -296,9 +338,10 @@ public class MainActivity extends Activity implements OnStreamListener {
         else if (throttle < 128) throttle = computeThrottle(-1);
     }
 
-    private void toggleFlip() {
-        isFlipped = !isFlipped;
-        Toast.makeText(this, isFlipped ? "Görüntü 180° Döndürüldü" : "Normal Görünüm", Toast.LENGTH_SHORT).show();
+    private void cycleRotation() {
+        rotationDegrees = (rotationDegrees + 90) % 360;
+        btnRotate.setText("🔄 " + rotationDegrees + "°");
+        Toast.makeText(this, "Ekran açısı: " + rotationDegrees + "°", Toast.LENGTH_SHORT).show();
     }
 
     private void capturePhoto() {
@@ -309,8 +352,8 @@ public class MainActivity extends Activity implements OnStreamListener {
         }
         try {
             Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
-            if (bmp != null && isFlipped) {
-                bmp = rotate180(bmp);
+            if (bmp != null && rotationDegrees != 0) {
+                bmp = rotateBitmap(bmp, rotationDegrees);
             }
             String fileName = "RC_IMG_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
             OutputStream os = openMediaOutputStream(fileName, "image/jpeg", Environment.DIRECTORY_PICTURES);
@@ -389,9 +432,9 @@ public class MainActivity extends Activity implements OnStreamListener {
         }
     }
 
-    private Bitmap rotate180(Bitmap src) {
+    private Bitmap rotateBitmap(Bitmap src, int degrees) {
         Matrix m = new Matrix();
-        m.postRotate(180f);
+        m.postRotate((float) degrees);
         return Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
     }
 
@@ -436,16 +479,23 @@ public class MainActivity extends Activity implements OnStreamListener {
         commandTimer = Executors.newSingleThreadScheduledExecutor();
         commandTimer.scheduleAtFixedRate(() -> {
             if (!streamStarted) return;
-            StreamClient client = StreamClient.getInstance();
-            if (client.isActive()) {
-                byte[] packet = new byte[]{
-                        (byte) 0x33,
-                        (byte) steering,
-                        (byte) throttle,
-                        (byte) flags,
-                        (byte) 0x88
-                };
-                client.sendCommand(packet, 0);
+            if (useRtspMode) {
+                RtspMjpegClient rc = rtspClient;
+                if (rc != null && rc.isActive()) {
+                    rc.sendDrivePacket(steering, throttle, flags);
+                }
+            } else {
+                StreamClient client = StreamClient.getInstance();
+                if (client.isActive()) {
+                    byte[] packet = new byte[]{
+                            (byte) 0x33,
+                            (byte) steering,
+                            (byte) throttle,
+                            (byte) flags,
+                            (byte) 0x88
+                    };
+                    client.sendCommand(packet, 0);
+                }
             }
         }, 100, 50, TimeUnit.MILLISECONDS);
     }
@@ -468,7 +518,8 @@ public class MainActivity extends Activity implements OnStreamListener {
 
         Bitmap bmp = BitmapFactory.decodeByteArray(jpegData, 0, jpegData.length);
         if (bmp != null) {
-            final Bitmap displayBmp = isFlipped ? rotate180(bmp) : bmp;
+            final int deg = rotationDegrees;
+            final Bitmap displayBmp = (deg != 0) ? rotateBitmap(bmp, deg) : bmp;
             runOnUiThread(() -> {
                 cameraView.setImageBitmap(displayBmp);
                 if (statusText.getVisibility() == View.VISIBLE) {
@@ -495,7 +546,11 @@ public class MainActivity extends Activity implements OnStreamListener {
             } catch (Exception ignored) {
             }
         }
-        if (streamStarted) {
+        if (rtspClient != null) {
+            rtspClient.stop();
+            rtspClient = null;
+        }
+        if (streamStarted && !useRtspMode) {
             StreamClient.getInstance().stopServer();
         }
     }
