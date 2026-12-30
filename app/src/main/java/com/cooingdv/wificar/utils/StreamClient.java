@@ -11,6 +11,7 @@ public class StreamClient {
     private static OnStreamListener listener;
     private static volatile boolean isActiveFlag = false;
     private boolean serverStarted = false;
+    private boolean everStarted = false;
 
     public static StreamClient getInstance() {
         if (instance == null) {
@@ -59,14 +60,19 @@ public class StreamClient {
         return isActiveFlag;
     }
 
-    public void startServer() {
+    public synchronized void startServer() {
         if (!serverStarted) {
             serverStarted = true;
-            new Thread(this::streamStartServer).start();
+            if (!everStarted) {
+                everStarted = true;
+                new Thread(this::streamStartServer).start();
+            } else {
+                streamStart();
+            }
         }
     }
 
-    public void stopServer() {
+    public synchronized void stopServer() {
         if (serverStarted) {
             streamStopServer();
             isActiveFlag = false;

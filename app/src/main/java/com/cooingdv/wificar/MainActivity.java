@@ -8,10 +8,12 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.net.ConnectivityManager;
+import android.net.DhcpInfo;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -47,6 +49,9 @@ public class MainActivity extends Activity implements OnStreamListener {
     private Button btnSpeed;
     private Button btnRecord;
     private ScheduledExecutorService commandTimer;
+    private ConnectivityManager.NetworkCallback wifiCallback;
+
+    private volatile boolean streamStarted = false;
 
     // 128 (0x80) = Nötr Merkez
     private volatile int steering = 128; // 1 = Sol, 255 = Sağ
@@ -70,12 +75,7 @@ public class MainActivity extends Activity implements OnStreamListener {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildLayout();
-        bindWifiNetwork();
-
-        StreamClient client = StreamClient.getInstance();
-        client.setOnStreamListener(this);
-        client.startServer();
-
+        bindWifiAndStart();
         startCommandLoop();
     }
 
@@ -90,7 +90,7 @@ public class MainActivity extends Activity implements OnStreamListener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Üst Araç Çubuğu: Fotoğraf, Video Kayıt, Hız Kademesi, 180° Döndür
+        // Üst Araç Çubuğu: Fotoğraf, Video Kayıt, Hız Kademesi, 180° Döndür, Yeniden Bağlan
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER);
@@ -101,11 +101,13 @@ public class MainActivity extends Activity implements OnStreamListener {
         btnRecord = makeTopBtn("⏺ KAYIT", this::toggleRecording);
         btnSpeed = makeTopBtn("⚡ HIZ: %100", this::cycleSpeed);
         Button btnFlip = makeTopBtn("🔄 180°", this::toggleFlip);
+        Button btnReconnect = makeTopBtn("📡 BAĞLAN", this::manualReconnect);
 
         topBar.addView(btnPhoto);
         topBar.addView(btnRecord);
         topBar.addView(btnSpeed);
         topBar.addView(btnFlip);
+        topBar.addView(btnReconnect);
 
         FrameLayout.LayoutParams topBarLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -118,7 +120,7 @@ public class MainActivity extends Activity implements OnStreamListener {
         statusText = new TextView(this);
         statusText.setText("Araç Wi-Fi Ağına Bağlanın (HD / KY-HD)...");
         statusText.setTextColor(Color.CYAN);
-        statusText.setBackgroundColor(0x99000000);
+        statusText.setBackgroundColor(0xAA000000);
         statusText.setPadding(24, 10, 24, 10);
         FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -154,6 +156,126 @@ public class MainActivity extends Activity implements OnStreamListener {
         root.addView(rightPad, rightLp);
 
         setContentView(root);
+    }
+
+    private void manualReconnect() {
+        boolean bound = bindExistingWifiSync();
+        if (bound) {
+            startStreamAfterWifiBound();
+            Toast.makeText(this, "Wi-Fi bağlandı, kamera aranıyor...", Toast.LENGTH_SHORT).show();
+        } else {
+            updateStatus("Wi-Fi bulunamadı! Telefonu aracın Wi-Fi ağına bağlayın.");
+            Toast.makeText(this, "Önce aracın Wi-Fi ağına bağlanın", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void bindWifiAndStart() {
+        // 1. Önce halihazırda bağlı olan Wi-Fi ağını senkron olarak bul ve sürece bağla
+        //    (Böylece UDP soketi 5G/mobil veri yerine doğrudan Wi-Fi üzerinden açılır)
+        if (bindExistingWifiSync()) {
+            startStreamAfterWifiBound();
+        }
+
+        // 2. İnternetsiz araç Wi-Fi ağlarını da yakalamak için NET_CAPABILITY_INTERNET kaldırılır
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+
+            wifiCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    bindNetwork(cm, network);
+                    startStreamAfterWifiBound();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    updateStatus("Wi-Fi bağlantısı koptu. Tekrar aracın ağına bağlanın...");
+                }
+            };
+
+            try {
+                cm.registerNetworkCallback(req, wifiCallback);
+            } catch (Exception e) {
+                updateStatus("Wi-Fi izleme hatası: " + e.getMessage());
+            }
+        }
+    }
+
+    private boolean bindExistingWifiSync() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            Network[] networks = cm.getAllNetworks();
+            if (networks != null) {
+                for (Network net : networks) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        bindNetwork(cm, net);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void bindNetwork(ConnectivityManager cm, Network network) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            cm.bindProcessToNetwork(network);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            ConnectivityManager.setProcessDefaultNetwork(network);
+        }
+        String info = getWifiInfoSummary();
+        updateStatus(info);
+    }
+
+    private String getWifiInfoSummary() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                DhcpInfo dhcp = wm.getDhcpInfo();
+                if (dhcp != null && dhcp.gateway != 0) {
+                    String ip = formatIp(dhcp.ipAddress);
+                    String gw = formatIp(dhcp.gateway);
+                    if ("192.168.169.1".equals(gw)) {
+                        return "Wi-Fi Bağlı (" + ip + " → " + gw + ":8800) - Kamera bekleniyor...";
+                    } else {
+                        return "Wi-Fi: " + ip + " | Ağ Geçidi: " + gw + " (Beklenen: 192.168.169.1)";
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return "Wi-Fi Bağlandı - Kamera bekleniyor (192.168.169.1:8800)...";
+    }
+
+    private String formatIp(int ip) {
+        return (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "." + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
+    }
+
+    private synchronized void startStreamAfterWifiBound() {
+        if (streamStarted) return;
+        try {
+            StreamClient client = StreamClient.getInstance();
+            client.setOnStreamListener(this);
+            client.startServer();
+            streamStarted = true;
+        } catch (Throwable t) {
+            updateStatus("Kamera kütüphanesi hatası: " + t.getMessage());
+        }
+    }
+
+    private void updateStatus(String msg) {
+        runOnUiThread(() -> {
+            if (statusText != null) {
+                statusText.setVisibility(View.VISIBLE);
+                statusText.setText(msg);
+            }
+        });
     }
 
     private int computeThrottle(int direction) {
@@ -310,27 +432,10 @@ public class MainActivity extends Activity implements OnStreamListener {
         return b;
     }
 
-    private void bindWifiNetwork() {
-        ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-        if (cm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            NetworkRequest req = new NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                    .build();
-            cm.requestNetwork(req, new ConnectivityManager.NetworkCallback() {
-                @Override
-                public void onAvailable(Network network) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        cm.bindProcessToNetwork(network);
-                    }
-                    runOnUiThread(() -> statusText.setText("Wi-Fi Bağlandı - Kamera Bekleniyor..."));
-                }
-            });
-        }
-    }
-
     private void startCommandLoop() {
         commandTimer = Executors.newSingleThreadScheduledExecutor();
         commandTimer.scheduleAtFixedRate(() -> {
+            if (!streamStarted) return;
             StreamClient client = StreamClient.getInstance();
             if (client.isActive()) {
                 byte[] packet = new byte[]{
@@ -375,7 +480,7 @@ public class MainActivity extends Activity implements OnStreamListener {
 
     @Override
     public void onReceiver(int message) {
-        runOnUiThread(() -> statusText.setText("Araç Mesajı: " + message));
+        updateStatus("Araç Mesajı: " + message);
     }
 
     @Override
@@ -383,6 +488,15 @@ public class MainActivity extends Activity implements OnStreamListener {
         super.onDestroy();
         if (isRecording) stopRecordingInternal();
         if (commandTimer != null) commandTimer.shutdownNow();
-        StreamClient.getInstance().stopServer();
+        if (wifiCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(wifiCallback);
+            } catch (Exception ignored) {
+            }
+        }
+        if (streamStarted) {
+            StreamClient.getInstance().stopServer();
+        }
     }
 }
